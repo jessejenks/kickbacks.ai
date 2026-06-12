@@ -25,6 +25,8 @@ export interface DesyncDeps {
   ccTurnActive?: () => boolean | null;
 }
 
+const STABLE_SYNC_MS = 60_000;
+
 export function setupDesyncDetector(
   state: DesyncState,
   timers: NodeJS.Timeout[],
@@ -35,6 +37,7 @@ export function setupDesyncDetector(
   let reloadTried = false;
   let toastShownAt = 0;
   let lastLoggedAt = 0;
+  let inSyncSince = 0;
 
   timers.push(setInterval(() => {
     try {
@@ -54,12 +57,20 @@ export function setupDesyncDetector(
         ccTurnActive: deps?.ccTurnActive?.() ?? null,
       });
 
-      // Overlay recovered (block.start observed since apply): re-arm the ladder.
+      // Overlay recovered (block.start observed since apply): only re-arm the
+      // ladder after sustained recovery. A transient block.start (e.g. a brief
+      // webview render that doesn't stick) followed by another desync used to
+      // reset the ladder immediately, causing rapid re-escalation through
+      // cycle → reload → toast within minutes.
       if (d.reason === "in-sync") {
-        cyclePatchTried = false;
-        reloadTried = false;
+        if (!inSyncSince) inSyncSince = now;
+        if (now - inSyncSince >= STABLE_SYNC_MS) {
+          cyclePatchTried = false;
+          reloadTried = false;
+        }
         return;
       }
+      inSyncSince = 0;
       if (d.action === "none") return;
 
       // Throttled desync log (observability) — at most once / 5 min.
