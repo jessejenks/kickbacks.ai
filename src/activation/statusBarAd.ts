@@ -18,6 +18,7 @@ const FRESH_ACTIVITY_MS = 4_000;
 // show (endShow), so the cap also bounds continuous statusbar dwell.
 const AD_SHOW_MAX_MS = 60_000;
 const AD_REST_MS = 20_000;
+const END_GRACE_MS = 4_000;
 
 export interface StatusBarAdDeps {
   logTail: LogTail;
@@ -65,6 +66,8 @@ export function setupStatusBarAd(deps: StatusBarAdDeps): void {
   let shownAd: PatchAd | null = null;
   let showStartedAt = 0;
   let restUntil = 0;
+  let endGraceTimer: NodeJS.Timeout | null = null;
+  let inGrace = false;
 
   // Visible-time accrual with a suspend clamp (the audit-#23 contract, same
   // as the CC block): visibleMs used to be a raw wall-clock span
@@ -111,6 +114,14 @@ export function setupStatusBarAd(deps: StatusBarAdDeps): void {
     }
   };
 
+  const clearGrace = (): void => {
+    if (endGraceTimer) {
+      clearTimeout(endGraceTimer); untrack(endGraceTimer);
+      endGraceTimer = null;
+    }
+    inGrace = false;
+  };
+
   // The 60s portfolio refresh adopts fresh session tokens by REPLACING the
   // ad objects in adRef (server tokens carry a 300s TTL; adRotation's
   // token-adopt branch builds new objects), so the `shownAd` snapshot keeps
@@ -148,7 +159,9 @@ export function setupStatusBarAd(deps: StatusBarAdDeps): void {
       // The 1s poll is the accrual clock while a show is live — each tick
       // contributes at most VISIBLE_GAP_CAP_MS, so a suspend gap collapses
       // to one capped slice instead of the whole sleep.
-      if (showing) accrueVisible();
+      // Paused during grace: the ad is still "open" but Claude isn't thinking,
+      // so no visible time should accrue.
+      if (showing && !inGrace) accrueVisible();
       const activity = logTail.current();
       const activityAgeMs = logTail.activityAgeMs();
       const freshTranscript = activityAgeMs !== null
@@ -185,6 +198,7 @@ export function setupStatusBarAd(deps: StatusBarAdDeps): void {
       // time), paint the earnings display IMMEDIATELY (that's the point —
       // the balance must get screen time), and rest before re-showing.
       if (showing && Date.now() - showStartedAt >= AD_SHOW_MAX_MS) {
+        clearGrace();
         endShow();
         restUntil = Date.now() + AD_REST_MS;
         clearRevert();
@@ -193,6 +207,10 @@ export function setupStatusBarAd(deps: StatusBarAdDeps): void {
       }
 
       if (eligible) {
+        if (inGrace) {
+          clearGrace();
+          lastAccrualMs = Date.now();
+        }
         clearRevert();
         if (!showing) {
           // Paint FIRST: a false return means the needs-reload lock owns the
@@ -217,7 +235,7 @@ export function setupStatusBarAd(deps: StatusBarAdDeps): void {
           });
 
           viewTickTimer = track(setInterval(() => {
-            if (!shownAd) return;
+            if (!shownAd || inGrace) return;
             accrueVisible();
             freshenToken();
             metrics.send("view_tick", {
@@ -238,21 +256,43 @@ export function setupStatusBarAd(deps: StatusBarAdDeps): void {
           }
         }
       } else if (showing) {
-        // No longer eligible while mid-display. Always end the show so
-        // view_tick stops and impression_viewable fires with the real
-        // visible duration.
-        endShow();
-        // Schedule the 6s revert ONLY on a clean thinking→idle transition.
-        // showActive() itself branches on sign-in (it paints the signed-out
-        // label when there's no token), so demo and real both revert cleanly.
-        // When kill interrupted the show, that setter already owns the bar —
-        // don't paint over it.
-        if (!thinking && !killedRef.current && !revertTimer) {
-          revertTimer = track(setTimeout(() => {
-            untrack(revertTimer);
-            revertTimer = null;
-            void showActive();
-          }, AD_DISPLAY_HOLD_MS));
+        // No longer eligible while mid-display. "Soft" ineligibility (only
+        // `thinking` flickered false — e.g. a permission dialog gap between
+        // tool calls) gets a grace period: the show stays open but accrual
+        // pauses, and if thinking resumes within END_GRACE_MS the show
+        // continues uninterrupted. "Hard" ineligibility (killed, ad gone,
+        // canPatch off) ends the show immediately.
+        const softIneligible = !thinking && !!ad && !ad.demo
+          && !killedRef.current && canPatch() && Date.now() >= restUntil;
+
+        if (softIneligible && !endGraceTimer) {
+          inGrace = true;
+          endGraceTimer = track(setTimeout(() => {
+            endGraceTimer = null;
+            inGrace = false;
+            lastAccrualMs = Date.now();
+            endShow();
+            if (!killedRef.current && !revertTimer) {
+              revertTimer = track(setTimeout(() => {
+                untrack(revertTimer);
+                revertTimer = null;
+                void showActive();
+              }, AD_DISPLAY_HOLD_MS));
+            }
+          }, END_GRACE_MS));
+        } else if (!softIneligible) {
+          // Hard ineligibility: cancel any pending grace and end immediately.
+          clearGrace();
+          endShow();
+          // Schedule the 6s revert ONLY on a clean thinking→idle transition.
+          // When kill interrupted the show, that setter already owns the bar.
+          if (!thinking && !killedRef.current && !revertTimer) {
+            revertTimer = track(setTimeout(() => {
+              untrack(revertTimer);
+              revertTimer = null;
+              void showActive();
+            }, AD_DISPLAY_HOLD_MS));
+          }
         }
       }
     } catch { /* prime directive: never break activation */ }

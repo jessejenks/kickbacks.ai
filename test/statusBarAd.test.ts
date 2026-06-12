@@ -125,13 +125,13 @@ describe("setupStatusBarAd", () => {
     expect(tickCalls[0][1]).toMatchObject({ surface: "statusbar" });
   });
 
-  it("fires impression_viewable when thinking ends", () => {
+  it("fires impression_viewable when thinking ends (after grace period)", () => {
     const d = makeDeps();
     d.logTail.current.mockReturnValue(thinking());
     setupStatusBarAd(d);
     vi.advanceTimersByTime(3000);
     d.logTail.current.mockReturnValue(idle());
-    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(5000);             // 4s grace + 1s margin
     const viewableCalls = d.metrics.send.mock.calls.filter(
       (c: unknown[]) => c[0] === "impression_viewable");
     expect(viewableCalls).toHaveLength(1);
@@ -139,15 +139,15 @@ describe("setupStatusBarAd", () => {
     expect(viewableCalls[0][1].visibleMs).toBeGreaterThan(0);
   });
 
-  it("calls showActive after 6-second hold when thinking ends", () => {
+  it("calls showActive after grace + 6-second hold when thinking ends", () => {
     const d = makeDeps();
     d.logTail.current.mockReturnValue(thinking());
     setupStatusBarAd(d);
     vi.advanceTimersByTime(2000);
     d.logTail.current.mockReturnValue(idle());
-    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(5000);             // 4s grace expires, endShow fires
     expect(d.showActive).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(6000);
+    vi.advanceTimersByTime(6000);             // 6s revert hold
     expect(d.showActive).toHaveBeenCalledTimes(1);
   });
 
@@ -209,7 +209,7 @@ describe("setupStatusBarAd", () => {
     vi.advanceTimersByTime(1000);
     expect(d.barState.adShowing).toBe(true);
     d.logTail.current.mockReturnValue(idle());
-    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(5000);             // 4s grace expires, then endShow
     expect(d.barState.adShowing).toBe(false);
   });
 
@@ -277,7 +277,7 @@ describe("setupStatusBarAd", () => {
     expect(ticks[ticks.length - 1][1]).toMatchObject(
       { adId: "ad1", sessionToken: "tok2" });
     d.logTail.current.mockReturnValue(idle());
-    vi.advanceTimersByTime(1000);            // endShow
+    vi.advanceTimersByTime(5000);            // 4s grace + endShow
     const viewable = d.metrics.send.mock.calls.filter(
       (c: unknown[]) => c[0] === "impression_viewable");
     expect(viewable).toHaveLength(1);
@@ -383,7 +383,7 @@ describe("setupStatusBarAd", () => {
     expect(d.statusBar.set).not.toHaveBeenCalled();
   });
 
-  it("ends a cli-driven show when the terminal turn completes", () => {
+  it("ends a cli-driven show when the terminal turn completes (after grace)", () => {
     const cliCurrent = vi.fn().mockReturnValue(thinking());
     const d = makeDeps({
       cliTail: { current: cliCurrent,
@@ -393,7 +393,7 @@ describe("setupStatusBarAd", () => {
     setupStatusBarAd(d);
     vi.advanceTimersByTime(2000);
     cliCurrent.mockReturnValue(idle());
-    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(5000);             // 4s grace + endShow
     const viewable = d.metrics.send.mock.calls.filter(
       (c: unknown[]) => c[0] === "impression_viewable");
     expect(viewable).toHaveLength(1);
@@ -447,7 +447,7 @@ describe("setupStatusBarAd", () => {
     setupStatusBarAd(d);
     vi.advanceTimersByTime(10_000);          // well under the cap
     d.logTail.current.mockReturnValue(idle());
-    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(5000);            // 4s grace expires, endShow fires
     expect(d.metrics.send).toHaveBeenCalledWith("impression_viewable",
       expect.objectContaining({ surface: "statusbar" }));
     expect(d.showActive).not.toHaveBeenCalled();  // 6s hold first
@@ -510,5 +510,124 @@ describe("setupStatusBarAd", () => {
     const ticksAfter = d.metrics.send.mock.calls.filter(
       (c: unknown[]) => c[0] === "view_tick").length;
     expect(ticksAfter).toBe(ticksBefore);
+  });
+
+  // Grace period: a brief thinking→idle→thinking flicker (e.g. a permission
+  // dialog between tool calls) should NOT end the show and restart it.
+  describe("end-show grace period", () => {
+    it("continues the show when thinking resumes within the grace window", () => {
+      const d = makeDeps();
+      d.logTail.current.mockReturnValue(thinking());
+      setupStatusBarAd(d);
+      vi.advanceTimersByTime(3000);            // show running for 3s
+      d.logTail.current.mockReturnValue(idle());
+      vi.advanceTimersByTime(2000);            // idle for 2s (within 4s grace)
+      d.logTail.current.mockReturnValue(thinking());
+      vi.advanceTimersByTime(1000);            // thinking resumes
+
+      // No endShow should have fired: no impression_viewable, still showing
+      const viewable = d.metrics.send.mock.calls.filter(
+        (c: unknown[]) => c[0] === "impression_viewable");
+      expect(viewable).toHaveLength(0);
+      expect(d.barState.adShowing).toBe(true);
+
+      // Only one impression_rendered (the original show, not a restart)
+      const rendered = d.metrics.send.mock.calls.filter(
+        (c: unknown[]) => c[0] === "impression_rendered");
+      expect(rendered).toHaveLength(1);
+    });
+
+    it("does not accrue visible time during the grace window", () => {
+      const d = makeDeps();
+      d.logTail.current.mockReturnValue(thinking());
+      setupStatusBarAd(d);
+      vi.advanceTimersByTime(3000);            // 3s visible
+      d.logTail.current.mockReturnValue(idle());
+      vi.advanceTimersByTime(2000);            // 2s grace (should not accrue)
+      d.logTail.current.mockReturnValue(thinking());
+      vi.advanceTimersByTime(3000);            // 3s more visible
+      d.logTail.current.mockReturnValue(idle());
+      vi.advanceTimersByTime(5000);            // grace expires, endShow fires
+
+      const viewable = d.metrics.send.mock.calls.filter(
+        (c: unknown[]) => c[0] === "impression_viewable");
+      expect(viewable).toHaveLength(1);
+      const visibleMs = (viewable[0][1] as { visibleMs: number }).visibleMs;
+      // Should be ~6s (3+3), not ~8s (3+2+3)
+      expect(visibleMs).toBeGreaterThanOrEqual(5000);
+      expect(visibleMs).toBeLessThan(7000);
+    });
+
+    it("does not emit view_tick during the grace window", () => {
+      const d = makeDeps();
+      d.logTail.current.mockReturnValue(thinking());
+      setupStatusBarAd(d);
+      vi.advanceTimersByTime(6000);            // 1 view_tick at 5s
+      const ticksBefore = d.metrics.send.mock.calls.filter(
+        (c: unknown[]) => c[0] === "view_tick").length;
+      expect(ticksBefore).toBeGreaterThanOrEqual(1);
+      d.logTail.current.mockReturnValue(idle());
+      vi.advanceTimersByTime(3000);            // in grace, a 5s tick boundary passes
+      const ticksDuring = d.metrics.send.mock.calls.filter(
+        (c: unknown[]) => c[0] === "view_tick").length;
+      expect(ticksDuring).toBe(ticksBefore);   // no new ticks during grace
+    });
+
+    it("ends the show normally when grace expires", () => {
+      const d = makeDeps();
+      d.logTail.current.mockReturnValue(thinking());
+      setupStatusBarAd(d);
+      vi.advanceTimersByTime(3000);
+      d.logTail.current.mockReturnValue(idle());
+      vi.advanceTimersByTime(5000);            // past 4s grace
+
+      const viewable = d.metrics.send.mock.calls.filter(
+        (c: unknown[]) => c[0] === "impression_viewable");
+      expect(viewable).toHaveLength(1);
+      expect(d.barState.adShowing).toBe(false);
+    });
+
+    it("fires the 6s revert timer after grace expires", () => {
+      const d = makeDeps();
+      d.logTail.current.mockReturnValue(thinking());
+      setupStatusBarAd(d);
+      vi.advanceTimersByTime(3000);
+      d.logTail.current.mockReturnValue(idle());
+      vi.advanceTimersByTime(5000);            // grace expires → endShow
+      expect(d.showActive).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(6000);            // revert hold
+      expect(d.showActive).toHaveBeenCalledTimes(1);
+    });
+
+    it("hard stop (killed) bypasses grace and ends immediately", () => {
+      const d = makeDeps();
+      d.logTail.current.mockReturnValue(thinking());
+      setupStatusBarAd(d);
+      vi.advanceTimersByTime(3000);
+      d.logTail.current.mockReturnValue(idle());
+      vi.advanceTimersByTime(1000);            // in grace
+      d.killedRef.current = true;
+      vi.advanceTimersByTime(1000);            // next poll sees killed
+
+      const viewable = d.metrics.send.mock.calls.filter(
+        (c: unknown[]) => c[0] === "impression_viewable");
+      expect(viewable).toHaveLength(1);
+      expect(d.barState.adShowing).toBe(false);
+    });
+
+    it("time-box cap fires cleanly during grace", () => {
+      const d = makeDeps();
+      d.logTail.current.mockReturnValue(thinking());
+      setupStatusBarAd(d);
+      vi.advanceTimersByTime(59_000);          // near the 60s cap
+      d.logTail.current.mockReturnValue(idle());
+      vi.advanceTimersByTime(1000);            // enters grace at 60s
+      vi.advanceTimersByTime(1000);            // 61s: cap fires during grace
+
+      const viewable = d.metrics.send.mock.calls.filter(
+        (c: unknown[]) => c[0] === "impression_viewable");
+      expect(viewable).toHaveLength(1);
+      expect(d.showActive).toHaveBeenCalled();
+    });
   });
 });
